@@ -12,6 +12,7 @@ import math
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -23,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "Pearl Miner"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 MINER_VERSION = "1.8.7"
 
 if getattr(sys, "frozen", False):
@@ -90,6 +91,29 @@ RED = "#e5534b"
 BLUE = "#4aa3ff"
 
 FONT = "Segoe UI"
+
+
+def read_gpu_memory():
+    """Занятая и общая видеопамять первой NVIDIA GPU в МБ (как в диспетчере задач).
+
+    Берём у nvidia-smi (идёт с драйвером NVIDIA); если его нет — возвращаем None.
+    """
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        cand = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "nvidia-smi.exe"
+        if not cand.exists():
+            return None
+        exe = str(cand)
+    try:
+        out = subprocess.check_output(
+            [exe, "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits", "-i", "0"],
+            creationflags=CREATE_NO_WINDOW, text=True, errors="replace", timeout=3,
+        )
+        first = out.strip().splitlines()[0]
+        used_s, total_s = [x.strip() for x in first.split(",")[:2]]
+        return float(used_s), float(total_s)
+    except Exception:
+        return None
 
 
 def load_config() -> dict:
@@ -191,6 +215,7 @@ class MinerApp:
         self.fan_var = tk.StringVar(value="— %")
         self.shares_var = tk.StringVar(value="0 / 0 / 0")
         self.clock_var = tk.StringVar(value="— / — МГц")
+        self.mem_var = tk.StringVar(value="ПАМЯТЬ GPU: — / — МБ")
         self.footer_var = tk.StringVar(value="")
 
         self._status_text = "Остановлен"
@@ -257,7 +282,10 @@ class MinerApp:
         self.status_lbl.pack(side="right", anchor="n")
 
         # percent card
-        tk.Label(outer, text="ЛИМИТ ПАМЯТИ  (--max-memory)", bg=BG, fg=MUTED, font=(FONT, 8, "bold")).pack(anchor="w", pady=(16, 4))
+        cap_row = tk.Frame(outer, bg=BG)
+        cap_row.pack(fill="x", pady=(16, 4))
+        tk.Label(cap_row, text="ЛИМИТ ПАМЯТИ  (--max-memory)", bg=BG, fg=MUTED, font=(FONT, 8, "bold")).pack(side="left")
+        tk.Label(cap_row, textvariable=self.mem_var, bg=BG, fg=ACCENT, font=(FONT, 8, "bold")).pack(side="right")
         row = tk.Frame(outer, bg=BG)
         row.pack(fill="x")
         self.radio_buttons = []
@@ -281,9 +309,9 @@ class MinerApp:
             self.radio_buttons.append(rb)
         tk.Label(
             outer, bg=BG, fg=MUTED, font=(FONT, 9), justify="left", wraplength=650, anchor="w",
-            text=("10% — майнер резервирует минимум видеопамяти (~300 МБ). Но pearlhash и так занимает ~350 МБ из 16 ГБ, "
-                  "поэтому во время игры надёжнее нажать «Пауза» — майнинг встанет мгновенно и игра получит всю карту. "
-                  "Лимит применяется при следующем запуске майнера."),
+            text=("10% — майнер резервирует минимум видеопамяти (занято ~1–1,5 ГБ из 16 ГБ). Лимит памяти не ограничивает "
+                  "загрузку ядер GPU: во время майнинга видеокарта всё равно работает почти на 100%, поэтому для игры "
+                  "надёжнее нажать «Пауза». Лимит применяется при следующем запуске майнера."),
         ).pack(anchor="w", pady=(6, 0))
 
         # pool balance card
@@ -447,6 +475,7 @@ class MinerApp:
         self.fan_var.set("— %")
         self.shares_var.set("0 / 0 / 0")
         self.clock_var.set("— / — МГц")
+        self.mem_var.set("ПАМЯТЬ GPU: — / — МБ")
         self._hashrate = 0.0
         self._update_income()
 
@@ -546,6 +575,7 @@ class MinerApp:
                 self.q.put(("stats", data))
             except Exception:
                 pass
+            self.q.put(("mem", read_gpu_memory()))
             time.sleep(1.0)
 
     def toggle_pause(self):
@@ -806,6 +836,8 @@ class MinerApp:
                     self._handle_log(payload)
                 elif kind == "stats":
                     self._apply_stats(payload)
+                elif kind == "mem":
+                    self._apply_mem(payload)
                 elif kind == "api_fail":
                     self._handle_api_fail(payload[0], payload[1])
                 elif kind == "pool":
@@ -839,6 +871,16 @@ class MinerApp:
         elif line.strip().startswith("===") or "запуск" in low or "остановка" in low:
             tag = "sys"
         self._append_log(line, tag)
+
+    def _apply_mem(self, info):
+        if not self.running:
+            return
+        if not info:
+            self.mem_var.set("ПАМЯТЬ GPU: н/д")
+            return
+        used, total = info
+        pct = (used / total * 100.0) if total else 0.0
+        self.mem_var.set(f"ПАМЯТЬ GPU: {used:.0f} / {total:.0f} МБ ({pct:.0f}%)")
 
     def _apply_stats(self, data: dict):
         if not self.running:

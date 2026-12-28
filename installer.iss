@@ -1,9 +1,9 @@
 ﻿#ifndef MyAppVersion
-  #define MyAppVersion "1.0.0"
+  #define MyAppVersion "1.0.1"
 #endif
 #define MyAppName "Pearl Miner"
 #define MyAppPublisher "python-dikrylosov"
-#define MyAppURL "https://github.com/python-dikrylosov/pearl-miner-gui"
+#define MyAppURL "https://github.com/python-dikrylosov/MyPearlMaining"
 #define MyAppExeName "PearlMinerGUI.exe"
 
 [Setup]
