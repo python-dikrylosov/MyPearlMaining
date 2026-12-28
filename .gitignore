@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+build/
+dist/
+onezerominer/
+*.spec
+*.log
+miner_gui_config.json
