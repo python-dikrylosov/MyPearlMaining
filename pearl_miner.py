@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "Pearl Miner"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 MINER_VERSION = "1.8.7"
 
 if getattr(sys, "frozen", False):
@@ -69,7 +69,60 @@ DEFAULTS = {
     "pool": "stratum+tcp://prl.kryptex.network:7048",
     "worker": "workername",
     "percent": 10,
+    "schedule_enabled": False,
+    "schedule_start": "21:00",
+    "schedule_end": "06:00",
 }
+
+HHMM_RE = re.compile(r"^\s*(\d{1,2})\s*[:.\s]?\s*(\d{2})\s*$")
+DAY_MINUTES = 24 * 60
+
+
+def parse_hhmm(value) -> int | None:
+    """'21:00' / '9:30' / '2100' → минут от полуночи; None, если формат неверный."""
+    if value is None:
+        return None
+    m = HHMM_RE.match(str(value))
+    if not m:
+        return None
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        return None
+    return hh * 60 + mm
+
+
+def fmt_hhmm(minutes: int) -> str:
+    minutes %= DAY_MINUTES
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def window_contains(start: int, end: int, now: int) -> bool:
+    """Попадает ли время now в окно [start, end). Окно через полночь (21:00–06:00) поддерживается."""
+    if start == end:
+        return False
+    if start < end:
+        return start <= now < end
+    return now >= start or now < end
+
+
+def minutes_until(target: int, now: int) -> int:
+    """Сколько минут осталось до target (0..1439)."""
+    return (target - now) % DAY_MINUTES
+
+
+def fmt_duration(minutes: int) -> str:
+    minutes = int(max(0, minutes))
+    h, m = divmod(minutes, 60)
+    if h and m:
+        return f"{h} ч {m:02d} мин"
+    if h:
+        return f"{h} ч"
+    return f"{m} мин"
+
+
+def now_minutes() -> int:
+    t = datetime.now()
+    return t.hour * 60 + t.minute
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 NOISE_RE = re.compile(
@@ -133,6 +186,13 @@ def load_config() -> dict:
         cfg["percent"] = 10
     if cfg["percent"] not in (10, 50, 90, 100):
         cfg["percent"] = 10
+    cfg["schedule_enabled"] = bool(cfg.get("schedule_enabled", False))
+    _s = parse_hhmm(cfg.get("schedule_start"))
+    _e = parse_hhmm(cfg.get("schedule_end"))
+    if _s is None or _e is None or _s == _e:
+        cfg["schedule_start"], cfg["schedule_end"] = "21:00", "06:00"
+    else:
+        cfg["schedule_start"], cfg["schedule_end"] = fmt_hhmm(_s), fmt_hhmm(_e)
     return cfg
 
 
@@ -203,6 +263,15 @@ class MinerApp:
             self.inc_rub_vars[_k] = tk.StringVar(value="")
 
         self.percent_var = tk.IntVar(value=self.cfg["percent"])
+        self.sched_enabled_var = tk.BooleanVar(value=bool(self.cfg.get("schedule_enabled")))
+        self.sched_start_var = tk.StringVar(value=self.cfg.get("schedule_start", "21:00"))
+        self.sched_end_var = tk.StringVar(value=self.cfg.get("schedule_end", "06:00"))
+        self.sched_state_var = tk.StringVar(value="")
+        self.sched_hint_var = tk.StringVar(value="")
+        self._sched_armed = False          # расписание взведено (после ручной остановки снимается)
+        self._sched_inside_prev = None     # было ли окно активно на прошлой проверке (для перехода «открылось»)
+        self._sched_auto_stop = False      # остановка инициирована расписанием, а не кнопкой
+        self._sched_commit_busy = False
         self.balance_var = tk.StringVar(value="— PRL")
         self.bal_conf_var = tk.StringVar(value="")
         self.bal_unconf_var = tk.StringVar(value="")
@@ -222,8 +291,8 @@ class MinerApp:
         self._status_color = MUTED
 
         root.title(APP_NAME)
-        root.geometry(self._initial_geometry(720, 970))
-        root.minsize(680, 900)
+        root.geometry(self._initial_geometry(720, 1000))
+        root.minsize(680, 940)
         root.configure(bg=BG)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         try:
@@ -235,7 +304,9 @@ class MinerApp:
 
         self._build_ui()
         self._update_footer()
+        self._update_schedule_hint()
         root.after(100, self._poll_queue)
+        root.after(600, self._boot)
         root.after(1000, self._tick)
         threading.Thread(target=self._pool_loop, daemon=True).start()
 
@@ -260,7 +331,7 @@ class MinerApp:
     def _build_ui(self):
         root = self.root
         outer = tk.Frame(root, bg=BG)
-        outer.pack(fill="both", expand=True, padx=18, pady=10)
+        outer.pack(fill="both", expand=True, padx=18, pady=8)
 
         # header
         head = tk.Frame(outer, bg=BG)
@@ -309,10 +380,46 @@ class MinerApp:
             self.radio_buttons.append(rb)
         tk.Label(
             outer, bg=BG, fg=MUTED, font=(FONT, 9), justify="left", wraplength=650, anchor="w",
-            text=("10% — майнер резервирует минимум видеопамяти (занято ~1–1,5 ГБ из 16 ГБ). Лимит памяти не ограничивает "
-                  "загрузку ядер GPU: во время майнинга видеокарта всё равно работает почти на 100%, поэтому для игры "
-                  "надёжнее нажать «Пауза». Лимит применяется при следующем запуске майнера."),
+            text=("10% — минимум видеопамяти (~1–1,5 ГБ из 16 ГБ). Ядра GPU лимит памяти не ограничивает: на время "
+                  "игры надёжнее «Пауза». Лимит применяется при следующем запуске майнера."),
         ).pack(anchor="w", pady=(6, 0))
+
+        # schedule card
+        sched = tk.Frame(outer, bg=CARD, padx=14, pady=8)
+        sched.pack(fill="x", pady=(10, 0))
+        sch_top = tk.Frame(sched, bg=CARD)
+        sch_top.pack(fill="x")
+        tk.Checkbutton(
+            sch_top, text="ПО РАСПИСАНИЮ", variable=self.sched_enabled_var, command=self._on_schedule_toggle,
+            bg=CARD, fg=TEXT, selectcolor=CARD_HI, activebackground=CARD, activeforeground=TEXT,
+            font=(FONT, 8, "bold"), bd=0, highlightthickness=0, cursor="hand2",
+        ).pack(side="left")
+        self.sched_state_lbl = tk.Label(
+            sch_top, textvariable=self.sched_state_var, bg=CARD, fg=MUTED, font=(FONT, 9, "bold"),
+        )
+        self.sched_state_lbl.pack(side="right")
+        sch_row = tk.Frame(sched, bg=CARD)
+        sch_row.pack(fill="x", pady=(6, 0))
+        tk.Label(sch_row, text="Работать с", bg=CARD, fg=MUTED, font=(FONT, 9)).pack(side="left")
+        entry_style = dict(
+            width=6, justify="center", bg=CARD_HI, fg=TEXT, insertbackground=TEXT, relief="flat",
+            font=("Consolas", 11, "bold"), bd=0, highlightthickness=1, highlightbackground=CARD_HI, highlightcolor=ACCENT,
+        )
+        self.sched_start_entry = tk.Entry(sch_row, textvariable=self.sched_start_var, **entry_style)
+        self.sched_start_entry.pack(side="left", padx=(8, 8), ipady=3)
+        tk.Label(sch_row, text="до", bg=CARD, fg=MUTED, font=(FONT, 9)).pack(side="left")
+        self.sched_end_entry = tk.Entry(sch_row, textvariable=self.sched_end_var, **entry_style)
+        self.sched_end_entry.pack(side="left", padx=(8, 0), ipady=3)
+        tk.Label(
+            sch_row, text="(ЧЧ:ММ, окно может переходить через полночь)", bg=CARD, fg=MUTED, font=(FONT, 8),
+        ).pack(side="left", padx=(10, 0))
+        for ent in (self.sched_start_entry, self.sched_end_entry):
+            ent.bind("<FocusOut>", lambda e: self._commit_schedule_times(False))
+            ent.bind("<Return>", lambda e: self._commit_schedule_times(True))
+        tk.Label(
+            sched, textvariable=self.sched_hint_var, bg=CARD, fg=MUTED, font=(FONT, 8),
+            anchor="w", justify="left", wraplength=650,
+        ).pack(fill="x", pady=(5, 0))
 
         # pool balance card
         bal = tk.Frame(outer, bg=CARD, padx=14, pady=10)
@@ -407,7 +514,7 @@ class MinerApp:
         self._set_buttons(False)
 
         # log
-        tk.Label(outer, text="ЛОГ", bg=BG, fg=MUTED, font=(FONT, 8, "bold")).pack(anchor="w", pady=(8, 4))
+        tk.Label(outer, text="ЛОГ", bg=BG, fg=MUTED, font=(FONT, 8, "bold")).pack(anchor="w", pady=(6, 3))
         logfr = tk.Frame(outer, bg=CARD)
         logfr.pack(fill="both", expand=True)
         self.log = tk.Text(
@@ -425,7 +532,7 @@ class MinerApp:
         self.log.tag_configure("dim", foreground=MUTED)
 
         # footer
-        tk.Label(outer, textvariable=self.footer_var, bg=BG, fg=MUTED, font=(FONT, 8), anchor="w").pack(fill="x", pady=(8, 0))
+        tk.Label(outer, textvariable=self.footer_var, bg=BG, fg=MUTED, font=(FONT, 8), anchor="w").pack(fill="x", pady=(6, 0))
 
     # ---------------- helpers ----------------
     def _update_footer(self):
@@ -435,6 +542,14 @@ class MinerApp:
         try:
             data = dict(self.cfg)
             data["percent"] = int(self.percent_var.get())
+            data["schedule_enabled"] = bool(self.sched_enabled_var.get())
+            s, e = self._sched_times()
+            if s is not None:
+                data["schedule_start"] = fmt_hhmm(s)
+                data["schedule_end"] = fmt_hhmm(e)
+            else:
+                data["schedule_start"] = self.cfg.get("schedule_start", "21:00")
+                data["schedule_end"] = self.cfg.get("schedule_end", "06:00")
             CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
             CONFIG_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception:
@@ -443,6 +558,187 @@ class MinerApp:
     def _on_percent_change(self):
         self.cfg["percent"] = int(self.percent_var.get())
         self._save_cfg()
+
+    # ---------------- расписание работы ----------------
+    def _schedule_enabled(self) -> bool:
+        return bool(self.sched_enabled_var.get())
+
+    def _sched_times(self):
+        s = parse_hhmm(self.sched_start_var.get())
+        e = parse_hhmm(self.sched_end_var.get())
+        if s is None or e is None or s == e:
+            return None, None
+        return s, e
+
+    def _sched_inside_now(self) -> bool:
+        s, e = self._sched_times()
+        if s is None:
+            return False
+        return window_contains(s, e, now_minutes())
+
+    def _is_waiting(self) -> bool:
+        """Расписание включено и взведено, но сейчас вне окна — ждём начала."""
+        if not (self._schedule_enabled() and self._sched_armed and not self.running and not self.stopping):
+            return False
+        s, e = self._sched_times()
+        if s is None:
+            return False
+        return not window_contains(s, e, now_minutes())
+
+    def _show_waiting_status(self):
+        s, _ = self._sched_times()
+        self._set_status(f"Ждём {fmt_hhmm(s)}" if s is not None else "Ждём окно", ACCENT)
+
+    def _commit_schedule_times(self, show_error: bool = False) -> bool:
+        if self._sched_commit_busy:
+            return False
+        self._sched_commit_busy = True
+        try:
+            s = parse_hhmm(self.sched_start_var.get())
+            e = parse_hhmm(self.sched_end_var.get())
+            if s is None or e is None or s == e:
+                if show_error:
+                    messagebox.showwarning(
+                        "Расписание",
+                        "Время указывается в формате ЧЧ:ММ, например 21:00 и 06:00.\n"
+                        "Начало и конец не должны совпадать.",
+                        parent=self.root,
+                    )
+                self.sched_start_var.set(self.cfg.get("schedule_start", "21:00"))
+                self.sched_end_var.set(self.cfg.get("schedule_end", "06:00"))
+                self._update_schedule_hint()
+                return False
+            ns, ne = fmt_hhmm(s), fmt_hhmm(e)
+            changed = ns != self.cfg.get("schedule_start") or ne != self.cfg.get("schedule_end")
+            self.sched_start_var.set(ns)
+            self.sched_end_var.set(ne)
+            if changed:
+                self.cfg["schedule_start"] = ns
+                self.cfg["schedule_end"] = ne
+                self._save_cfg()
+                self._append_log(f"=== Расписание: окно {ns}–{ne} ===", "sys")
+                if self._schedule_enabled() and self._sched_armed:
+                    # пересчитать окно сразу: если сейчас внутри — запустить, если снаружи — остановить
+                    inside = window_contains(s, e, now_minutes())
+                    self._sched_inside_prev = not inside
+                    self._schedule_tick()
+            self._update_schedule_hint()
+            return True
+        finally:
+            self._sched_commit_busy = False
+
+    def _on_schedule_toggle(self):
+        if self.sched_enabled_var.get():
+            s, e = self._sched_times()
+            if s is None:
+                messagebox.showwarning(
+                    "Расписание",
+                    "Сначала укажите время в формате ЧЧ:ММ, например 21:00 и 06:00.\n"
+                    "Начало и конец не должны совпадать.",
+                    parent=self.root,
+                )
+                self.sched_enabled_var.set(False)
+                self._save_cfg()
+                self._update_schedule_hint()
+                return
+            self.cfg["schedule_enabled"] = True
+            self._save_cfg()
+            self._sched_armed = True
+            self._append_log(f"=== Расписание включено: {fmt_hhmm(s)}–{fmt_hhmm(e)} ===", "sys")
+            inside = window_contains(s, e, now_minutes())
+            self._sched_inside_prev = not inside
+            self._schedule_tick()
+        else:
+            was_waiting = self._is_waiting()
+            self.cfg["schedule_enabled"] = False
+            self._sched_armed = False
+            self._sched_auto_stop = False
+            self._save_cfg()
+            self._append_log("=== Расписание выключено ===", "sys")
+            if was_waiting and not self.running and not self.stopping:
+                self._set_status("Остановлен", MUTED)
+            self._set_buttons(self.running)
+            self._update_schedule_hint()
+
+    def _schedule_tick(self):
+        s, e = self._sched_times()
+        if s is None:
+            self._sched_inside_prev = None
+            self._update_schedule_hint(False)
+            return
+        inside = window_contains(s, e, now_minutes())
+        prev = self._sched_inside_prev
+        self._sched_inside_prev = inside
+        if self._schedule_enabled() and self._sched_armed:
+            if inside and prev is False and not self.running and not self.stopping:
+                self._append_log("=== Расписание: окно началось — запускаем майнер ===", "sys")
+                self.start_mining()
+            elif not inside and self.running and not self.stopping:
+                self._append_log("=== Расписание: окно закончилось — останавливаем майнер ===", "sys")
+                self._sched_auto_stop = True
+                self.stop_mining(schedule=True)
+            if self._is_waiting():
+                st = f"Ждём {fmt_hhmm(s)}"
+                if self._status_text != st or self._status_color != ACCENT:
+                    self._set_status(st, ACCENT)
+                self._set_buttons(False)
+        self._update_schedule_hint(inside)
+
+    def _update_schedule_hint(self, inside=None):
+        s, e = self._sched_times()
+        if s is None:
+            self.sched_state_var.set("НЕВЕРНОЕ ВРЕМЯ")
+            self.sched_state_lbl.configure(fg=RED)
+            self.sched_hint_var.set("Время в формате ЧЧ:ММ, например 21:00 и 06:00 (начало и конец не должны совпадать).")
+            return
+        now_m = now_minutes()
+        if inside is None:
+            inside = window_contains(s, e, now_m)
+        win = f"{fmt_hhmm(s)}–{fmt_hhmm(e)}"
+        if not self._schedule_enabled():
+            state, color = "ВЫКЛЮЧЕНО", MUTED
+            hint = f"Окно {win}. Включите галочку — майнер сам запустится в начале окна и остановится в конце."
+        elif self.stopping:
+            state, color = "ОСТАНОВКА…", ACCENT
+            hint = f"Окно {win} · останавливаем майнер…"
+        elif self.running:
+            left = fmt_duration(minutes_until(e, now_m))
+            if self.paused:
+                state, color = "ПАУЗА", BLUE
+                hint = f"Окно {win} · пауза вручную · до остановки {left}"
+            else:
+                state, color = "В ОКНЕ", GREEN
+                hint = f"Окно {win} · до остановки по расписанию {left}"
+        elif self._sched_armed:
+            if inside:
+                state, color = "НЕ ЗАПУЩЕН", RED
+                hint = f"Окно {win} · майнер не запущен — нажмите «Запустить»"
+            else:
+                state, color = f"ЖДЁМ {fmt_hhmm(s)}", ACCENT
+                hint = f"Окно {win} · до запуска {fmt_duration(minutes_until(s, now_m))} · майнер остановлен"
+        else:
+            state, color = "ОСТАНОВЛЕНО", MUTED
+            hint = f"Окно {win} · остановлено вручную — «Запустить», чтобы снова ждать окно"
+        self.sched_state_var.set(state)
+        self.sched_state_lbl.configure(fg=color)
+        self.sched_hint_var.set(hint)
+
+    def _boot(self):
+        """Старт приложения: если расписание включено — взводим и сразу запускаем/ждём окно."""
+        if not self._schedule_enabled():
+            return
+        s, e = self._sched_times()
+        if s is None:
+            self._update_schedule_hint()
+            return
+        self._sched_armed = True
+        inside = window_contains(s, e, now_minutes())
+        self._sched_inside_prev = inside
+        if inside:
+            self._append_log("=== Расписание: окно активно — запускаем майнер ===", "sys")
+            self.start_mining()
+        else:
+            self._schedule_tick()
 
     def _set_status(self, text: str, color: str):
         self._status_text = text
@@ -457,16 +753,21 @@ class MinerApp:
         self.status_lbl.configure(text=txt, fg=self._status_color)
 
     def _set_buttons(self, running: bool):
+        waiting = (not running) and self._is_waiting()
         if running:
             self.btn_start.configure(state="disabled")
             self.btn_pause.configure(state="normal")
+            self.btn_stop.configure(state="normal")
+        elif waiting:
+            self.btn_start.configure(state="disabled")
+            self.btn_pause.configure(state="disabled", text="Пауза")
             self.btn_stop.configure(state="normal")
         else:
             self.btn_start.configure(state="normal")
             self.btn_pause.configure(state="disabled", text="Пауза")
             self.btn_stop.configure(state="disabled")
         for rb in self.radio_buttons:
-            rb.configure(state="disabled" if running else "normal")
+            rb.configure(state="disabled" if (running or waiting) else "normal")
 
     def _reset_stats(self):
         self.hash_var.set("— TH/s")
@@ -515,8 +816,29 @@ class MinerApp:
         ]
 
     def start_mining(self):
-        if self.running:
+        if self.running or self.stopping:
             return
+        if self._schedule_enabled():
+            s, e = self._sched_times()
+            if s is None:
+                messagebox.showwarning(
+                    "Расписание",
+                    "Исправьте время расписания: формат ЧЧ:ММ, например 21:00 и 06:00.\n"
+                    "Начало и конец не должны совпадать.",
+                )
+                return
+            if not window_contains(s, e, now_minutes()):
+                # вне окна расписания: не запускаем майнер, а взводим ожидание
+                if not self._is_waiting():
+                    self._sched_armed = True
+                    self._sched_inside_prev = False
+                    self._append_log(f"=== Расписание: ждём {fmt_hhmm(s)} ===", "sys")
+                    self._show_waiting_status()
+                    self._set_buttons(False)
+                    self._update_schedule_hint(False)
+                return
+            self._sched_armed = True
+            self._sched_inside_prev = True
         if not MINER_EXE.exists():
             messagebox.showerror("Pearl Miner", f"Не найден майнер:\n{MINER_EXE}")
             return
@@ -615,12 +937,24 @@ class MinerApp:
             if self.running:
                 self._set_status("Пауза", BLUE)
 
-    def stop_mining(self):
+    def stop_mining(self, schedule: bool = False):
+        if not schedule:
+            # ручная остановка снимает расписание с взвода (ждём следующего «Запустить»)
+            self._sched_armed = False
+            self._sched_auto_stop = False
+        if self.stopping:
+            return
         proc = self.proc
         if not self.running or proc is None:
+            self._set_buttons(False)
+            if not schedule:
+                self._set_status("Остановлен", MUTED)
+                self._update_schedule_hint(False)
             return
         self.stopping = True
-        self._append_log("=== Остановка… ===", "sys")
+        self._append_log("=== Остановка по расписанию… ===" if schedule else "=== Остановка… ===", "sys")
+        if schedule:
+            self._update_schedule_hint()
         threading.Thread(target=self._stop_worker, args=(proc,), daemon=True).start()
 
     def _stop_worker(self, proc):
@@ -933,15 +1267,20 @@ class MinerApp:
         self.proc = None
         self.stopping = False
         self.started_at = 0.0
+        self._sched_auto_stop = False
         self._set_buttons(False)
         self._reset_stats()
         self._append_log(f"=== Майнер остановлен (код {rc}) ===", "sys")
-        if was_stopping:
+        if self._is_waiting():
+            self._show_waiting_status()
+        elif was_stopping:
             self._set_status("Остановлен", MUTED)
         else:
             self._set_status(f"Остановлен (код {rc})", RED)
+        self._update_schedule_hint()
 
     def _tick(self):
+        self._schedule_tick()
         if self.running:
             self._render_status()
         self.root.after(1000, self._tick)
