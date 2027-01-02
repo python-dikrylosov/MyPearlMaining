@@ -18,13 +18,15 @@ import sys
 import threading
 import time
 import urllib.request
+import ctypes
+from ctypes import wintypes
 import tkinter as tk
 from tkinter import messagebox
 from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "Pearl Miner"
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 MINER_VERSION = "1.8.7"
 
 if getattr(sys, "frozen", False):
@@ -72,6 +74,7 @@ DEFAULTS = {
     "schedule_enabled": False,
     "schedule_start": "21:00",
     "schedule_end": "06:00",
+    "close_to_tray": True,
 }
 
 HHMM_RE = re.compile(r"^\s*(\d{1,2})\s*[:.\s]?\s*(\d{2})\s*$")
@@ -131,6 +134,12 @@ NOISE_RE = re.compile(
 )
 CREATE_NO_WINDOW = 0x08000000
 
+# один экземпляр приложения и скрытое окно трея
+SINGLE_MUTEX_NAME = "Local\\PearlMinerGUI_SingleInstance_v1"
+ERROR_ALREADY_EXISTS = 183
+TRAY_CLASS_NAME = "PearlMinerGUI_TrayWnd_v1"
+TRAY_WINDOW_TITLE = "Pearl Miner Tray"
+
 # palette
 BG = "#16171c"
 CARD = "#20222a"
@@ -187,6 +196,7 @@ def load_config() -> dict:
     if cfg["percent"] not in (10, 50, 90, 100):
         cfg["percent"] = 10
     cfg["schedule_enabled"] = bool(cfg.get("schedule_enabled", False))
+    cfg["close_to_tray"] = bool(cfg.get("close_to_tray", True))
     _s = parse_hhmm(cfg.get("schedule_start"))
     _e = parse_hhmm(cfg.get("schedule_end"))
     if _s is None or _e is None or _s == _e:
@@ -235,6 +245,510 @@ def fmt_money(v) -> str:
         return s.rstrip("0").rstrip(".") if "." in s else s
     except Exception:
         return f"{v:.6f}"
+
+
+def build_tray_tip(status_text: str, running: bool = False, paused: bool = False,
+                   hash_text: str = "", power_text: str = "", temp_text: str = "",
+                   limit_pct: int | None = None) -> str:
+    """Текст всплывающей подсказки иконки в трее (не длиннее 127 символов)."""
+    parts = [f"{APP_NAME} — {status_text or 'Остановлен'}"]
+    if running and not paused:
+        h = str(hash_text or "").strip()
+        if h and not h.startswith("—"):
+            parts.append(h)
+        p = str(power_text or "").strip()
+        if p and not p.startswith("—"):
+            parts.append(p)
+        t = str(temp_text or "").strip()
+        if t and not t.startswith("—"):
+            parts.append(t.split("/")[0].strip())
+    if limit_pct is not None:
+        try:
+            parts.append(f"лимит {int(limit_pct)}%")
+        except Exception:
+            pass
+    return " · ".join(parts)[:127]
+
+
+def acquire_single_instance(mutex_name: str = SINGLE_MUTEX_NAME):
+    """Захватывает именованный мьютекс «один экземпляр».
+
+    Возвращает handle (держим до выхода), False — экземпляр уже запущен,
+    None — проверить не удалось (тогда просто работаем без блокировки).
+    """
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        ctypes.set_last_error(0)
+        h = k32.CreateMutexW(None, False, mutex_name)
+        err = ctypes.get_last_error()
+        if not h:
+            return None
+        if err == ERROR_ALREADY_EXISTS:
+            k32.CloseHandle(h)
+            return False
+        return h
+    except Exception:
+        return None
+
+
+def release_single_instance(handle):
+    if not handle:
+        return
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        k32.CloseHandle(handle)
+    except Exception:
+        pass
+
+
+def signal_existing_instance(timeout: float = 3.0) -> bool:
+    """Просит уже запущенный экземпляр показать окно (если он ещё поднимается — ждём до timeout)."""
+    try:
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        u32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        u32.FindWindowW.restype = wintypes.HWND
+        u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        u32.PostMessageW.restype = wintypes.BOOL
+        deadline = time.time() + timeout
+        while True:
+            hwnd = u32.FindWindowW(TRAY_CLASS_NAME, None)
+            if hwnd:
+                u32.PostMessageW(hwnd, TrayIcon.WM_TRAY_WAKE, 0, 0)
+                return True
+            if time.time() >= deadline:
+                return False
+            time.sleep(0.1)
+    except Exception:
+        return False
+
+
+# ---------------- системный трей Windows (Win32 через ctypes) ----------------
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+class _NOTIFYICONDATAW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("hWnd", wintypes.HWND),
+        ("uID", wintypes.UINT),
+        ("uFlags", wintypes.UINT),
+        ("uCallbackMessage", wintypes.UINT),
+        ("hIcon", wintypes.HICON),
+        ("szTip", wintypes.WCHAR * 128),
+        ("dwState", wintypes.DWORD),
+        ("dwStateMask", wintypes.DWORD),
+        ("szInfo", wintypes.WCHAR * 256),
+        ("uVersion", wintypes.UINT),
+        ("szInfoTitle", wintypes.WCHAR * 64),
+        ("dwInfoFlags", wintypes.DWORD),
+        ("guidItem", _GUID),
+        ("hBalloonIcon", wintypes.HICON),
+    ]
+
+
+_LRESULT = ctypes.c_ssize_t
+_WNDPROC = ctypes.WINFUNCTYPE(_LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+
+class _WNDCLASSEXW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.UINT),
+        ("style", wintypes.UINT),
+        ("lpfnWndProc", _WNDPROC),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HINSTANCE),
+        ("hIcon", wintypes.HICON),
+        ("hCursor", wintypes.HANDLE),
+        ("hbrBackground", wintypes.HBRUSH),
+        ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR),
+        ("hIconSm", wintypes.HICON),
+    ]
+
+
+NIM_ADD, NIM_MODIFY, NIM_DELETE = 0x0, 0x1, 0x2
+NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_INFO = 0x1, 0x2, 0x4, 0x10
+NIIF_INFO = 0x1
+WM_NULL, WM_DESTROY, WM_CLOSE, WM_TIMER = 0x0000, 0x0002, 0x0010, 0x0113
+WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_CONTEXTMENU = 0x0202, 0x0203, 0x0205, 0x007B
+WM_APP = 0x8000
+MF_GRAYED = 0x1
+MF_SEPARATOR = 0x800
+TPM_RETURNCMD, TPM_NONOTIFY, TPM_RIGHTBUTTON = 0x100, 0x80, 0x2
+
+
+class TrayIcon:
+    """Иконка в системном трее: всплывающая подсказка, клики, контекстное меню.
+
+    Работает в отдельном потоке со своим циклом сообщений Windows: скрытое окно принимает
+    сообщения трея и меню, действия пользователя кладутся в общую очередь приложения
+    (kind="wake" / kind="tray"), а подсказка и состояние меню обновляются из главного потока
+    через set_state().
+    """
+
+    WM_TRAYICON = WM_APP + 1
+    WM_TRAY_WAKE = WM_APP + 2
+    WM_TRAY_REFRESH = WM_APP + 3
+    WM_TRAY_MENU = WM_APP + 4
+    TIMER_ID = 1
+    TIMER_MS = 500
+    CMD_OPEN, CMD_START, CMD_PAUSE, CMD_STOP, CMD_EXIT = 1001, 1002, 1003, 1004, 1005
+
+    def __init__(self, events: "queue.Queue[tuple]", icon_path: Path | None = None, add_icon: bool = True):
+        self._events = events
+        self._icon_path = icon_path
+        self._add_icon_enabled = bool(add_icon)
+        self._lock = threading.Lock()
+        self._tip = APP_NAME
+        self._state = {"running": False, "paused": False, "waiting": False, "stopping": False}
+        self._tip_dirty = False
+        self._balloon_req = None
+        self._thread = None
+        self._hwnd = None
+        self._ready = threading.Event()
+        self._ok = False
+        self._icon_added = False
+        self._hicon = None
+        self._icon_owned = False
+        self._wndproc = None
+        self._hinst = None
+        self._taskbar_created = 0
+        self._u32 = None
+        self._shell = None
+        self._k32 = None
+
+    # --- вызывается из главного потока ---
+    def start(self):
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(target=self._run, name="PearlMinerTray", daemon=True)
+        self._thread.start()
+
+    def available(self) -> bool:
+        if not self._ready.is_set():
+            self._ready.wait(1.5)
+        return bool(self._ok)
+
+    def set_state(self, tip: str, state: dict | None = None):
+        with self._lock:
+            tip = (tip or APP_NAME)[:127]
+            if tip != self._tip:
+                self._tip = tip
+                self._tip_dirty = True
+            if state:
+                self._state = dict(state)
+
+    def balloon(self, title: str, text: str):
+        with self._lock:
+            self._balloon_req = ((title or APP_NAME)[:63], (text or "")[:255])
+        self._post(self.WM_TRAY_REFRESH)
+
+    def stop(self):
+        self._post(WM_CLOSE)
+        t = self._thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=2.0)
+
+    def _post(self, msg: int):
+        hwnd = self._hwnd
+        if hwnd and self._u32 is not None:
+            try:
+                self._u32.PostMessageW(hwnd, msg, 0, 0)
+            except Exception:
+                pass
+
+    # --- поток трея ---
+    def _setup_api(self):
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        shell = ctypes.WinDLL("shell32", use_last_error=True)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._u32, self._shell, self._k32 = u32, shell, k32
+        u32.RegisterClassExW.argtypes = [ctypes.POINTER(_WNDCLASSEXW)]
+        u32.RegisterClassExW.restype = wintypes.ATOM
+        u32.CreateWindowExW.argtypes = [
+            wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+        ]
+        u32.CreateWindowExW.restype = wintypes.HWND
+        u32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        u32.DefWindowProcW.restype = _LRESULT
+        u32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+        u32.GetMessageW.restype = wintypes.BOOL
+        u32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        u32.TranslateMessage.restype = wintypes.BOOL
+        u32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        u32.DispatchMessageW.restype = _LRESULT
+        u32.PostQuitMessage.argtypes = [ctypes.c_int]
+        u32.PostQuitMessage.restype = None
+        u32.DestroyWindow.argtypes = [wintypes.HWND]
+        u32.DestroyWindow.restype = wintypes.BOOL
+        u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        u32.PostMessageW.restype = wintypes.BOOL
+        u32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+        u32.RegisterWindowMessageW.restype = wintypes.UINT
+        u32.LoadImageW.argtypes = [
+            wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT, ctypes.c_int, ctypes.c_int, wintypes.UINT,
+        ]
+        u32.LoadImageW.restype = wintypes.HANDLE
+        u32.LoadIconW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
+        u32.LoadIconW.restype = wintypes.HICON
+        u32.DestroyIcon.argtypes = [wintypes.HICON]
+        u32.DestroyIcon.restype = wintypes.BOOL
+        u32.GetSystemMetrics.argtypes = [ctypes.c_int]
+        u32.GetSystemMetrics.restype = ctypes.c_int
+        u32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, wintypes.LPVOID]
+        u32.SetTimer.restype = ctypes.c_size_t
+        u32.CreatePopupMenu.argtypes = []
+        u32.CreatePopupMenu.restype = wintypes.HMENU
+        u32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
+        u32.AppendMenuW.restype = wintypes.BOOL
+        u32.SetMenuDefaultItem.argtypes = [wintypes.HMENU, wintypes.UINT, wintypes.UINT]
+        u32.SetMenuDefaultItem.restype = wintypes.BOOL
+        u32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+        u32.GetCursorPos.restype = wintypes.BOOL
+        u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        u32.SetForegroundWindow.restype = wintypes.BOOL
+        u32.TrackPopupMenu.argtypes = [
+            wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wintypes.HWND, ctypes.POINTER(wintypes.POINT),
+        ]
+        u32.TrackPopupMenu.restype = ctypes.c_int
+        u32.DestroyMenu.argtypes = [wintypes.HMENU]
+        u32.DestroyMenu.restype = wintypes.BOOL
+        shell.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(_NOTIFYICONDATAW)]
+        shell.Shell_NotifyIconW.restype = wintypes.BOOL
+        k32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        k32.GetModuleHandleW.restype = wintypes.HANDLE
+
+    def _load_icon(self):
+        path = self._icon_path
+        if path is not None:
+            try:
+                if Path(path).exists():
+                    cx = self._u32.GetSystemMetrics(49) or 16   # SM_CXSMICON
+                    cy = self._u32.GetSystemMetrics(50) or 16   # SM_CYSMICON
+                    h = self._u32.LoadImageW(self._hinst, str(path), 1, cx, cy, 0x10)  # IMAGE_ICON, LR_LOADFROMFILE
+                    if h:
+                        return h, True
+            except Exception:
+                pass
+        try:
+            h = self._u32.LoadIconW(None, ctypes.cast(ctypes.c_void_p(32512), wintypes.LPCWSTR))  # IDI_APPLICATION
+            if h:
+                return h, False
+        except Exception:
+            pass
+        return None, False
+
+    def _create_window(self):
+        self._setup_api()
+        self._hinst = self._k32.GetModuleHandleW(None)
+        self._wndproc = _WNDPROC(self._window_proc)
+        wc = _WNDCLASSEXW()
+        wc.cbSize = ctypes.sizeof(_WNDCLASSEXW)
+        wc.style = 0
+        wc.lpfnWndProc = self._wndproc
+        wc.hInstance = self._hinst
+        wc.lpszClassName = TRAY_CLASS_NAME
+        self._u32.RegisterClassExW(ctypes.byref(wc))  # 0, если класс уже зарегистрирован в процессе — не ошибка
+        hwnd = self._u32.CreateWindowExW(
+            0, TRAY_CLASS_NAME, TRAY_WINDOW_TITLE, 0, 0, 0, 0, 0, None, None, self._hinst, None,
+        )
+        if not hwnd:
+            raise OSError(f"CreateWindowExW failed: {ctypes.get_last_error()}")
+        self._hwnd = hwnd
+        self._taskbar_created = int(self._u32.RegisterWindowMessageW("TaskbarCreated") or 0)
+        self._u32.SetTimer(hwnd, self.TIMER_ID, self.TIMER_MS, None)
+        self._hicon, self._icon_owned = self._load_icon()
+
+    def _run(self):
+        try:
+            self._create_window()
+            if self._add_icon_enabled:
+                self._icon_added = self._add_icon()
+            self._ok = bool(self._icon_added or not self._add_icon_enabled)
+            self._ready.set()
+            if not self._ok:
+                return
+            with self._lock:
+                self._tip_dirty = True
+            self._apply_refresh()
+            msg = wintypes.MSG()
+            while True:
+                r = self._u32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+                if r <= 0:
+                    break
+                self._u32.TranslateMessage(ctypes.byref(msg))
+                self._u32.DispatchMessageW(ctypes.byref(msg))
+        except Exception:
+            self._ready.set()
+        finally:
+            self._cleanup()
+
+    def _cleanup(self):
+        try:
+            self._remove_icon()
+        except Exception:
+            pass
+        try:
+            if self._hicon and self._icon_owned and self._u32 is not None:
+                self._u32.DestroyIcon(self._hicon)
+        except Exception:
+            pass
+        self._hicon = None
+        self._hwnd = None
+        self._icon_added = False
+        if not self._ready.is_set():
+            self._ok = False
+            self._ready.set()
+
+    def _new_nid(self) -> _NOTIFYICONDATAW:
+        nid = _NOTIFYICONDATAW()
+        nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+        nid.hWnd = self._hwnd
+        nid.uID = 1
+        return nid
+
+    def _add_icon(self) -> bool:
+        if not self._hwnd or not self._hicon:
+            return False
+        nid = self._new_nid()
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+        nid.uCallbackMessage = self.WM_TRAYICON
+        nid.hIcon = self._hicon
+        with self._lock:
+            tip = self._tip
+            self._tip_dirty = False
+        nid.szTip = tip[:127]
+        ok = bool(self._shell.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)))
+        self._icon_added = ok
+        return ok
+
+    def _remove_icon(self):
+        if self._icon_added and self._hwnd and self._shell is not None:
+            nid = self._new_nid()
+            self._shell.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
+            self._icon_added = False
+
+    def _apply_refresh(self):
+        if not self._icon_added or not self._hwnd:
+            with self._lock:
+                self._balloon_req = None
+            return
+        with self._lock:
+            tip_dirty = self._tip_dirty
+            tip = self._tip
+            balloon_req = self._balloon_req
+            self._tip_dirty = False
+            self._balloon_req = None
+        if tip_dirty:
+            nid = self._new_nid()
+            nid.uFlags = NIF_TIP
+            nid.szTip = tip[:127]
+            self._shell.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+        if balloon_req:
+            title, text = balloon_req
+            nid = self._new_nid()
+            nid.uFlags = NIF_INFO
+            nid.szInfoTitle = title
+            nid.szInfo = text
+            nid.dwInfoFlags = NIIF_INFO
+            self._shell.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+
+    def _show_menu(self, hwnd):
+        with self._lock:
+            st = dict(self._state)
+        running = bool(st.get("running"))
+        paused = bool(st.get("paused"))
+        waiting = bool(st.get("waiting"))
+        stopping = bool(st.get("stopping"))
+        u32 = self._u32
+        menu = u32.CreatePopupMenu()
+        if not menu:
+            return
+        cmd = 0
+        try:
+            u32.AppendMenuW(menu, 0, self.CMD_OPEN, "Открыть Pearl Miner")
+            u32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
+            u32.AppendMenuW(
+                menu, 0 if (not running and not waiting and not stopping) else MF_GRAYED,
+                self.CMD_START, "Запустить майнинг",
+            )
+            u32.AppendMenuW(
+                menu, 0 if (running and not stopping) else MF_GRAYED,
+                self.CMD_PAUSE, "Продолжить" if paused else "Пауза",
+            )
+            u32.AppendMenuW(
+                menu, 0 if ((running and not stopping) or waiting) else MF_GRAYED,
+                self.CMD_STOP, "Остановить майнинг",
+            )
+            u32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
+            u32.AppendMenuW(menu, 0, self.CMD_EXIT, "Выход")
+            u32.SetMenuDefaultItem(menu, self.CMD_OPEN, 0)
+            pt = wintypes.POINT()
+            u32.GetCursorPos(ctypes.byref(pt))
+            u32.SetForegroundWindow(hwnd)
+            cmd = int(u32.TrackPopupMenu(
+                menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, None,
+            ))
+            u32.PostMessageW(hwnd, WM_NULL, 0, 0)
+        finally:
+            u32.DestroyMenu(menu)
+        action = {
+            self.CMD_OPEN: "open",
+            self.CMD_START: "start",
+            self.CMD_PAUSE: "pause",
+            self.CMD_STOP: "stop",
+            self.CMD_EXIT: "exit",
+        }.get(cmd)
+        if action:
+            self._events.put(("tray", action))
+
+    def _window_proc(self, hwnd, msg, wparam, lparam):
+        try:
+            if msg == self.WM_TRAYICON:
+                ev = int(lparam) & 0xFFFF
+                if ev in (WM_LBUTTONUP, WM_LBUTTONDBLCLK):
+                    self._events.put(("wake", None))
+                elif ev in (WM_RBUTTONUP, WM_CONTEXTMENU):
+                    self._u32.PostMessageW(hwnd, self.WM_TRAY_MENU, 0, 0)
+                return 0
+            if msg == self.WM_TRAY_MENU:
+                self._show_menu(hwnd)
+                return 0
+            if msg == self.WM_TRAY_WAKE:
+                self._events.put(("wake", None))
+                return 0
+            if msg in (self.WM_TRAY_REFRESH, WM_TIMER):
+                self._apply_refresh()
+                return 0
+            if self._taskbar_created and msg == self._taskbar_created:
+                self._add_icon()
+                return 0
+            if msg == WM_CLOSE:
+                self._u32.DestroyWindow(hwnd)
+                return 0
+            if msg == WM_DESTROY:
+                self._remove_icon()
+                self._u32.PostQuitMessage(0)
+                return 0
+        except Exception:
+            pass
+        return self._u32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
 
 class MinerApp:
@@ -289,6 +803,10 @@ class MinerApp:
 
         self._status_text = "Остановлен"
         self._status_color = MUTED
+        self._tray = None
+        self._tray_hint_shown = False
+        self._hidden_in_tray = False
+        self._quitting = False
 
         root.title(APP_NAME)
         root.geometry(self._initial_geometry(720, 1000))
@@ -305,6 +823,12 @@ class MinerApp:
         self._build_ui()
         self._update_footer()
         self._update_schedule_hint()
+        try:
+            self._tray = TrayIcon(self.q, ASSETS_DIR / "logo.ico")
+            self._tray.start()
+        except Exception:
+            self._tray = None
+        self._update_tray_tip()
         root.after(100, self._poll_queue)
         root.after(600, self._boot)
         root.after(1000, self._tick)
@@ -558,6 +1082,7 @@ class MinerApp:
     def _on_percent_change(self):
         self.cfg["percent"] = int(self.percent_var.get())
         self._save_cfg()
+        self._update_tray_tip()
 
     # ---------------- расписание работы ----------------
     def _schedule_enabled(self) -> bool:
@@ -744,6 +1269,7 @@ class MinerApp:
         self._status_text = text
         self._status_color = color
         self._render_status()
+        self._update_tray_tip()
 
     def _render_status(self):
         txt = f"● {self._status_text}"
@@ -821,6 +1347,7 @@ class MinerApp:
         if self._schedule_enabled():
             s, e = self._sched_times()
             if s is None:
+                self._show_window()
                 messagebox.showwarning(
                     "Расписание",
                     "Исправьте время расписания: формат ЧЧ:ММ, например 21:00 и 06:00.\n"
@@ -840,9 +1367,11 @@ class MinerApp:
             self._sched_armed = True
             self._sched_inside_prev = True
         if not MINER_EXE.exists():
+            self._show_window()
             messagebox.showerror("Pearl Miner", f"Не найден майнер:\n{MINER_EXE}")
             return
         if self._miner_already_running():
+            self._show_window()
             messagebox.showwarning(
                 "Pearl Miner",
                 "OneZeroMiner уже запущен (возможно, через pearl.bat).\n"
@@ -864,6 +1393,7 @@ class MinerApp:
                 creationflags=CREATE_NO_WINDOW, bufsize=1,
             )
         except Exception as e:
+            self._show_window()
             messagebox.showerror("Pearl Miner", f"Не удалось запустить майнер:\n{e}")
             self.proc = None
             return
@@ -952,6 +1482,7 @@ class MinerApp:
                 self._update_schedule_hint(False)
             return
         self.stopping = True
+        self._update_tray_tip()
         self._append_log("=== Остановка по расписанию… ===" if schedule else "=== Остановка… ===", "sys")
         if schedule:
             self._update_schedule_hint()
@@ -1163,6 +1694,8 @@ class MinerApp:
 
     # ---------------- queue / stats ----------------
     def _poll_queue(self):
+        if self._quitting:
+            return
         try:
             for _ in range(80):
                 kind, payload = self.q.get_nowait()
@@ -1181,9 +1714,21 @@ class MinerApp:
                         self.bal_pct_var.set("Нет связи с пулом — попробую ещё раз через минуту…")
                 elif kind == "exit":
                     self._handle_exit(payload)
+                elif kind == "wake":
+                    self._show_window()
+                elif kind == "tray":
+                    self._handle_tray_action(payload)
+                if self._quitting:
+                    return
         except queue.Empty:
             pass
-        self.root.after(100, self._poll_queue)
+        except tk.TclError:
+            return
+        if not self._quitting:
+            try:
+                self.root.after(100, self._poll_queue)
+            except tk.TclError:
+                pass
 
     def _handle_log(self, line: str):
         low = line.lower()
@@ -1283,14 +1828,109 @@ class MinerApp:
         self._schedule_tick()
         if self.running:
             self._render_status()
+        self._update_tray_tip()
         self.root.after(1000, self._tick)
+
+    # ---------------- трей / окно / выход ----------------
+    def _update_tray_tip(self):
+        tray = getattr(self, "_tray", None)
+        if tray is None:
+            return
+        try:
+            pct = int(self.percent_var.get())
+        except Exception:
+            pct = int(self.cfg.get("percent", 10))
+        tip = build_tray_tip(
+            self._status_text, running=self.running, paused=self.paused,
+            hash_text=self.hash_var.get(), power_text=self.power_var.get(),
+            temp_text=self.temp_var.get(), limit_pct=pct,
+        )
+        state = {
+            "running": bool(self.running and not self.stopping),
+            "paused": bool(self.paused),
+            "waiting": bool(self._is_waiting()),
+            "stopping": bool(self.stopping),
+        }
+        try:
+            tray.set_state(tip, state)
+        except Exception:
+            pass
+
+    def _show_window(self):
+        try:
+            self.root.deiconify()
+            self.root.state("normal")
+            self.root.lift()
+            try:
+                self.root.attributes("-topmost", True)
+                self.root.after(150, lambda: self.root.attributes("-topmost", False))
+            except Exception:
+                pass
+            self.root.focus_force()
+        except Exception:
+            pass
+        self._hidden_in_tray = False
+
+    def hide_to_tray(self, silent: bool = False):
+        """Прячет окно в трей; майнер и расписание продолжают работать.
+
+        silent=True — старт свёрнутым (--minimized/--autostart): без шарика-подсказки;
+        если трей недоступен, окно просто остаётся на экране.
+        """
+        tray = getattr(self, "_tray", None)
+        if tray is None or not tray.available():
+            if silent:
+                return
+            self._quit_app(ask=True)
+            return
+        try:
+            self.root.withdraw()
+        except Exception:
+            return
+        self._hidden_in_tray = True
+        if silent:
+            self._append_log("=== Запуск свёрнутым в трей ===", "sys")
+            return
+        if not self._tray_hint_shown:
+            self._tray_hint_shown = True
+            try:
+                tray.balloon(
+                    APP_NAME,
+                    "Свёрнуто в трей — майнер продолжает работать. Клик по иконке откроет окно, правый клик — меню.",
+                )
+            except Exception:
+                pass
+        self._append_log("=== Окно свёрнуто в трей ===", "sys")
+
+    def _handle_tray_action(self, action: str):
+        if action == "open":
+            self._show_window()
+        elif action == "start":
+            self.start_mining()
+        elif action == "pause":
+            if self.running and not self.stopping:
+                self.toggle_pause()
+        elif action == "stop":
+            if self.running or self._is_waiting():
+                self.stop_mining()
+        elif action == "exit":
+            self._quit_app(ask=True)
+
+    def _stop_tray(self):
+        tray = getattr(self, "_tray", None)
+        self._tray = None
+        if tray is not None:
+            try:
+                tray.stop()
+            except Exception:
+                pass
 
     # ---------------- settings / close ----------------
     def open_settings(self):
         top = tk.Toplevel(self.root)
         top.title("Настройки")
         top.configure(bg=BG)
-        top.geometry("640x260")
+        top.geometry("640x330")
         top.transient(self.root)
         top.grab_set()
 
@@ -1305,6 +1945,12 @@ class MinerApp:
         p_var = field("Пул", "pool", 2)
         k_var = field("Воркер", "worker", 4)
         top.columnconfigure(0, weight=1)
+        tray_var = tk.BooleanVar(value=bool(self.cfg.get("close_to_tray", True)))
+        tk.Checkbutton(
+            top, text="Закрывать окно (×) в трей — майнер продолжает работать; выход — через меню иконки в трее",
+            variable=tray_var, bg=BG, fg=TEXT, selectcolor=CARD, activebackground=BG, activeforeground=TEXT,
+            font=(FONT, 9), bd=0, highlightthickness=0, cursor="hand2", anchor="w",
+        ).grid(row=6, column=0, sticky="w", padx=16, pady=(16, 0))
 
         def save():
             w = w_var.get().strip()
@@ -1317,6 +1963,7 @@ class MinerApp:
             self.cfg["wallet"] = w
             self.cfg["pool"] = p
             self.cfg["worker"] = k
+            self.cfg["close_to_tray"] = bool(tray_var.get())
             self._save_cfg()
             self._update_footer()
             self._append_log("=== Настройки сохранены (применятся при следующем запуске) ===", "sys")
@@ -1327,16 +1974,18 @@ class MinerApp:
                 self._pool_wake.set()
 
         btns = tk.Frame(top, bg=BG)
-        btns.grid(row=6, column=0, sticky="e", padx=16, pady=16)
+        btns.grid(row=7, column=0, sticky="e", padx=16, pady=16)
         tk.Button(btns, text="Отмена", command=top.destroy, bg=CARD, fg=TEXT, relief="flat", bd=0, padx=14, pady=7, font=(FONT, 10), cursor="hand2").pack(side="left")
         tk.Button(btns, text="Сохранить", command=save, bg=ACCENT, fg="#1b1408", relief="flat", bd=0, padx=14, pady=7, font=(FONT, 10, "bold"), cursor="hand2").pack(side="left", padx=(8, 0))
 
-    def on_close(self):
-        self._stop.set()
-        self._pool_wake.set()
-        if self.running and self.proc is not None:
+    def _quit_app(self, ask: bool = True):
+        """Полный выход из программы: при работающем майнере — с подтверждением и остановкой."""
+        if self.running and self.proc is not None and ask:
+            self._show_window()
             if not messagebox.askokcancel("Pearl Miner", "Майнер работает. Остановить и выйти?"):
                 return
+        self._quitting = True
+        if self.running and self.proc is not None:
             self.stopping = True
             try:
                 req = urllib.request.Request(API + "/exit", data=b"", method="POST")
@@ -1355,21 +2004,42 @@ class MinerApp:
                     )
                 except Exception:
                     pass
-        self.root.destroy()
+        self._stop.set()
+        self._pool_wake.set()
+        self._stop_tray()
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def on_close(self):
+        if bool(self.cfg.get("close_to_tray", True)):
+            self.hide_to_tray()
+        else:
+            self._quit_app(ask=True)
 
 
 def main():
     try:
         if sys.platform == "win32":
-            import ctypes
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
         pass
-    root = tk.Tk()
-    app = MinerApp(root)
-    if "--autostart" in sys.argv:
-        root.after(800, app.start_mining)
-    root.mainloop()
+    lock = acquire_single_instance()
+    if lock is False:
+        # уже запущено — показываем окно существующего экземпляра и выходим
+        signal_existing_instance()
+        return
+    try:
+        root = tk.Tk()
+        app = MinerApp(root)
+        if "--minimized" in sys.argv or "--autostart" in sys.argv:
+            app.hide_to_tray(silent=True)
+        if "--autostart" in sys.argv:
+            root.after(800, app.start_mining)
+        root.mainloop()
+    finally:
+        release_single_instance(lock)
 
 
 if __name__ == "__main__":

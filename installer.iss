@@ -1,5 +1,5 @@
 ﻿#ifndef MyAppVersion
-  #define MyAppVersion "1.0.2"
+  #define MyAppVersion "1.0.3"
 #endif
 #define MyAppName "Pearl Miner"
 #define MyAppPublisher "python-dikrylosov"
@@ -38,7 +38,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "Создать ярлык на рабочем столе"; GroupDescription: "Ярлыки:"; Flags: unchecked
-Name: "autostart"; Description: "Запускать Pearl Miner при входе в Windows (сразу с майнингом)"; GroupDescription: "Автозапуск:"; Flags: unchecked
+Name: "autostart"; Description: "Запускать Pearl Miner при входе в Windows (сразу с майнингом, окно в трее)"; GroupDescription: "Автозапуск:"; Flags: unchecked
 
 [Files]
 Source: "dist\PearlMinerGUI.exe"; DestDir: "{app}"; Flags: ignoreversion

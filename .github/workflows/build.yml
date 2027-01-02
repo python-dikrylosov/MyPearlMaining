@@ -31,7 +31,7 @@ jobs:
       - name: Build portable exe and installer
         shell: pwsh
         run: |
-          $ver = "1.0.2"
+          $ver = "1.0.3"
           if ($env:GITHUB_REF -like "refs/tags/v*") { $ver = $env:GITHUB_REF.Substring(11) }
           ./build.ps1 -Version $ver
 
